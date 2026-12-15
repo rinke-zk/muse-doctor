@@ -3,7 +3,7 @@
 **Health-check your Muse / AI-agent workspace before you share it.**
 **给你的 Muse / AI 智能体工作区做体检，分享之前先查一遍。**
 
-[![CI](https://github.com/yangyangzhikai5-sys/muse-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/yangyangzhikai5-sys/muse-doctor/actions/workflows/ci.yml)
+[![CI](https://github.com/rinke-zk/muse-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/rinke-zk/muse-doctor/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
 ![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen.svg)
@@ -22,7 +22,7 @@ no dependencies, stdlib-only Python.
 ## Quick start / 快速开始
 
 ```bash
-git clone https://github.com/yangyangzhikai5-sys/muse-doctor.git
+git clone https://github.com/rinke-zk/muse-doctor.git
 cd muse-doctor
 
 # Check any workspace / 检查任意工作区
@@ -108,7 +108,7 @@ Starter templates live in [`templates/`](templates/): a lean `AGENTS.md` and
 ```yaml
 - name: Doctor your agent workspace
   run: |
-    git clone --depth 1 https://github.com/yangyangzhikai5-sys/muse-doctor.git /tmp/muse-doctor
+    git clone --depth 1 https://github.com/rinke-zk/muse-doctor.git /tmp/muse-doctor
     python3 /tmp/muse-doctor/muse_doctor.py . --fail-on error
 ```
 
