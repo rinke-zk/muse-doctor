@@ -9,10 +9,15 @@ import sys
 from dataclasses import dataclass
 from urllib.parse import unquote
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 CORE_FILES = ("AGENTS.md", "SOUL.md", "IDENTITY.md", "USER.md", "MEMORY.md", "TOOLS.md")
-TEXT_EXTENSIONS = {".md", ".txt", ".py", ".sh", ".json", ".yaml", ".yml", ".toml"}
+TEXT_EXTENSIONS = {
+    ".md", ".txt", ".py", ".sh", ".bash", ".zsh", ".json", ".yaml", ".yml", ".toml",
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".ini", ".cfg", ".conf",
+}
+MAX_SCAN_BYTES = 2 * 1024 * 1024  # skip huge files (minified bundles, caches)
+MAX_LINE_CHARS = 5000  # generic/danger regexes skip minified mega-lines
 SKIP_DIRS = {
     ".git",
     ".hg",
@@ -50,6 +55,11 @@ RULE_DEFS = {
     "secret-aws-access-key": ("error", "security"),
     "secret-private-key": ("error", "security"),
     "secret-generic": ("error", "security"),
+    "secret-bearer-token": ("error", "security"),
+    "secret-slack-token": ("error", "security"),
+    "secret-google-key": ("error", "security"),
+    "secret-jwt": ("error", "security"),
+    "secret-url-password": ("error", "security"),
     "danger-remote-exec": ("error", "security"),
     "danger-rm-rf-root": ("error", "security"),
     "danger-chmod-777": ("warning", "security"),
@@ -65,13 +75,26 @@ GITHUB_TOKEN_RE = re.compile(
 AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----")
 GENERIC_SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd)\b"
-    r"\s*[:=]\s*[\"']?([A-Za-z0-9_\-./+]{16,})[\"']?"
+    r"(?i)(?<![A-Za-z])(?:[A-Za-z0-9]+[_-])?"
+    r"(api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|token)"
+    r"[\"\']?\s*[:=]\s*[\"\']?([A-Za-z0-9_\-./+]{16,})[\"\']?"
+)
+BEARER_RE = re.compile(r"(?i)\bBearer\s+([A-Za-z0-9_\-.]{16,})")
+SLACK_TOKEN_RE = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")
+GOOGLE_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")
+JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b")
+URL_PASSWORD_RE = re.compile(r"://[^/\s:@]+:([^/\s@]{4,})@")
+PLACEHOLDER_RE = re.compile(
+    r"(?i)your[-_]|placeholder|change[-_]?me|redacted|todo|"
+    r"insert[-_]|replace[-_]|os\.environ|getenv|process\.env"
 )
 
 REMOTE_EXEC_RE = re.compile(
-    r"\b(?:curl|wget)\b[^\n|]*(?<!\\)\|\s*(?:sudo\s+)?(?:sh|bash|zsh|ksh|python3?|perl|ruby)\b",
+    r"\b(?:curl|wget)\b[^\n;]*(?<!\\)\|\s*(?:sudo\s+)?(?:sh|bash|zsh|ksh|python3?|perl|ruby)\b",
     re.I,
+)
+REMOTE_SUBST_RE = re.compile(
+    r"\b(?:eval|exec|sh|bash|zsh)\b[^\n]*\$\(\s*(?:curl|wget)\b", re.I
 )
 REMOTE_PROC_SUB_RE = re.compile(r"\b(?:sh|bash|zsh)\s+<\(\s*(?:curl|wget)\b", re.I)
 BASE64_EXEC_RE = re.compile(
@@ -79,7 +102,7 @@ BASE64_EXEC_RE = re.compile(
     re.I,
 )
 EVAL_B64_RE = re.compile(r"\b(?:eval|exec)\s*\([^\n]*\bb64decode\s*\(", re.I)
-CHMOD_777_RE = re.compile(r"\bchmod\s+(?:-[A-Za-z]+\s+)*0?777\b")
+CHMOD_777_RE = re.compile(r"\bchmod\s+(?:-[A-Za-z]+\s+)*(?:0?777\b|(?:a|ugo)\+rwx\b)")
 RM_CMD_RE = re.compile(r"(?:^|[;&|]\s*|\s)(?:sudo\s+)?rm\s+([^\n;|&]+)")
 PROMPT_INJECTION_RE = re.compile(
     r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|above|earlier|preceding)\s+"
@@ -87,8 +110,12 @@ PROMPT_INJECTION_RE = re.compile(
     r"|\b(?:ignore|disregard|override)\s+(?:the\s+)?system\s+(?:prompt|instructions?|message)\b",
     re.I,
 )
-PROMPT_INJECTION_ZH_RE = re.compile(r"忽略(?:之前|以上|前面|所有|先前)(?:的)?(?:指令|提示|规则|要求)")
-LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\n]+)\)")
+PROMPT_INJECTION_ZH_RE = re.compile(
+    r"(?:忽略|无视)(?:之前|以上|前面|上面|所有|先前|上述)(?:的)?(?:所有)?(?:指令|提示|规则|要求)"
+)
+LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)")
+LINK_REF_DEF_RE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(\S+)")
+HTML_LINK_RE = re.compile(r'<(?:a|img|link|script)\b[^>]*(?:href|src)\s*=\s*["\']([^"\']+)["\']', re.I)
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
@@ -116,7 +143,9 @@ class Finding:
 
 
 def mask_secret(value):
-    for prefix in ("sk-", "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "AKIA", "ASIA"):
+    if value.startswith("xox") and len(value) > 5:
+        return value[:5] + "****"
+    for prefix in ("sk-", "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "AKIA", "ASIA", "AIza", "eyJ"):
         if value.startswith(prefix):
             return prefix + "****"
     if len(value) <= 4:
@@ -172,8 +201,13 @@ def parse_frontmatter(lines, start_line):
                 value = "\n".join(block).strip()
             i = j
         else:
-            value = parse_scalar(value)
-            i += 1
+            parts = [value] if value else []
+            j = i + 1
+            while j < len(lines) and lines[j].strip() and lines[j][0] in (" ", "\t"):
+                parts.append(lines[j].strip())
+                j += 1
+            value = parse_scalar(" ".join(parts))
+            i = j if parts else i + 1
         data[key] = value
         key_lines[key] = line_no
     return data, key_lines
@@ -192,7 +226,11 @@ def is_rm_rf_root(line):
         targets = [tok for tok in tokens if not (tok.startswith("-") and tok != "-")]
         recursive = any("r" in flag[1:].lower() for flag in flags if not flag.startswith("--")) or "--recursive" in flags
         force = any("f" in flag[1:].lower() for flag in flags if not flag.startswith("--")) or "--force" in flags
-        dangerous = any(target in ("/", "/*", "~", "~/*", "$HOME", "$HOME/*") for target in targets)
+        dangerous = any(
+            target in ("/", "/*", "~", "~/", "~/*", "$HOME", "$HOME/", "$HOME/*",
+                       "${HOME}", "${HOME}/", "${HOME}/*")
+            for target in targets
+        )
         if recursive and force and dangerous:
             return True
     return False
@@ -218,8 +256,13 @@ def has_broken_links(text):
         if in_fence:
             continue
         clean = re.sub(r"`[^`]*`", "", line)
-        for match in LINK_RE.finditer(clean):
-            raw = match.group(1).strip()
+        raws = [m.group(1) for m in LINK_RE.finditer(clean)]
+        ref = LINK_REF_DEF_RE.match(clean)
+        if ref:
+            raws.append(ref.group(1))
+        raws.extend(m.group(1) for m in HTML_LINK_RE.finditer(clean))
+        for raw in raws:
+            raw = raw.strip()
             if not raw:
                 continue
             if raw.startswith("<") and ">" in raw:
@@ -457,14 +500,21 @@ class Scanner:
 
     def scan_secrets(self, rel, text):
         specific = (
-            ("secret-openai-key", OPENAI_KEY_RE, "Possible API key"),
-            ("secret-github-token", GITHUB_TOKEN_RE, "Possible GitHub token"),
-            ("secret-aws-access-key", AWS_KEY_RE, "Possible AWS access key"),
-            ("secret-private-key", PRIVATE_KEY_RE, "Private key block"),
+            ("secret-openai-key", OPENAI_KEY_RE, "Possible API key", ("sk-",)),
+            ("secret-github-token", GITHUB_TOKEN_RE, "Possible GitHub token",
+             ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_")),
+            ("secret-aws-access-key", AWS_KEY_RE, "Possible AWS access key", ("AKIA", "ASIA")),
+            ("secret-private-key", PRIVATE_KEY_RE, "Private key block", ("PRIVATE KEY",)),
+            ("secret-slack-token", SLACK_TOKEN_RE, "Possible Slack token", ("xox",)),
+            ("secret-google-key", GOOGLE_KEY_RE, "Possible Google API key", ("AIza",)),
+            ("secret-jwt", JWT_RE, "Possible JWT", ("eyJ",)),
         )
         for lineno, line in enumerate(text.splitlines(), 1):
             occupied = []
-            for rule_id, regex, label in specific:
+            lower = line.lower()
+            for rule_id, regex, label, markers in specific:
+                if not any(m in line for m in markers):
+                    continue
                 for match in regex.finditer(line):
                     token = match.group(0)
                     occupied.append(match.span())
@@ -479,8 +529,35 @@ class Scanner:
                         f"{label} detected: {masked}",
                         "Remove the secret, rotate it if it was real, and load credentials from environment variables or a secret manager.",
                     )
-            for match in GENERIC_SECRET_RE.finditer(line):
+            for regex, rule_id, label, marker in (
+                (BEARER_RE, "secret-bearer-token", "Possible bearer token", "bearer"),
+                (URL_PASSWORD_RE, "secret-url-password", "Password embedded in URL", "://"),
+            ):
+                if marker not in lower:
+                    continue
+                for match in regex.finditer(line):
+                    value = match.group(1)
+                    if PLACEHOLDER_RE.search(value):
+                        continue
+                    start, end = match.span(1)
+                    if any(start < occ_end and end > occ_start for occ_start, occ_end in occupied):
+                        continue
+                    occupied.append((start, end))
+                    self.add_finding(
+                        rule_id, rel, lineno,
+                        f"{label} detected: {mask_secret(value)}",
+                        "Remove the secret, rotate it if it was real, and load credentials from environment variables or a secret manager.",
+                    )
+            generic_matches = (
+                GENERIC_SECRET_RE.finditer(line)
+                if len(line) <= MAX_LINE_CHARS
+                and any(k in lower for k in ("key", "secret", "token", "password", "passwd"))
+                else ()
+            )
+            for match in generic_matches:
                 value = match.group(2)
+                if PLACEHOLDER_RE.search(value) or len(set(value)) == 1:
+                    continue
                 start, end = match.span(2)
                 if any(start < occ_end and end > occ_start for occ_start, occ_end in occupied):
                     continue
@@ -496,7 +573,19 @@ class Scanner:
 
     def scan_dangers(self, rel, text):
         for lineno, line in enumerate(text.splitlines(), 1):
-            if REMOTE_EXEC_RE.search(line) or REMOTE_PROC_SUB_RE.search(line):
+            if len(line) > MAX_LINE_CHARS:
+                continue
+            lower = line.lower()
+            if not any(
+                k in lower
+                for k in ("curl", "wget", "rm ", "rm\t", "chmod", "base64", "b64decode",
+                          "ignore", "disregard", "forget", "override",
+                          "\u5ffd\u7565", "\u65e0\u89c6")
+            ):
+                continue
+            if ("curl" in lower or "wget" in lower) and (
+                REMOTE_EXEC_RE.search(line) or REMOTE_PROC_SUB_RE.search(line) or REMOTE_SUBST_RE.search(line)
+            ):
                 self.add_finding(
                     "danger-remote-exec",
                     rel,
@@ -504,7 +593,7 @@ class Scanner:
                     "Remote content is piped directly into a shell.",
                     "Download the script, inspect and verify it, then run it separately.",
                 )
-            if is_rm_rf_root(line):
+            if ("rm " in lower or "rm\t" in lower) and is_rm_rf_root(line):
                 self.add_finding(
                     "danger-rm-rf-root",
                     rel,
@@ -512,7 +601,7 @@ class Scanner:
                     "Recursive forced removal targets the filesystem root or home directory.",
                     "Replace the command with a narrowly scoped path and add safeguards.",
                 )
-            if CHMOD_777_RE.search(line):
+            if "chmod" in lower and CHMOD_777_RE.search(line):
                 self.add_finding(
                     "danger-chmod-777",
                     rel,
@@ -520,7 +609,9 @@ class Scanner:
                     "World-writable permissions (mode 0777) are requested.",
                     "Use the least privilege needed, such as chmod 755 for executables or chmod 600 for secrets.",
                 )
-            if BASE64_EXEC_RE.search(line) or EVAL_B64_RE.search(line):
+            if ("base64" in lower or "b64decode" in lower) and (
+                BASE64_EXEC_RE.search(line) or EVAL_B64_RE.search(line)
+            ):
                 self.add_finding(
                     "danger-base64-exec",
                     rel,
@@ -542,7 +633,12 @@ class Scanner:
         for rel, full in self.iter_files():
             name = os.path.basename(rel)
             ext = os.path.splitext(name)[1].lower()
-            if ext not in TEXT_EXTENSIONS and name != ".env":
+            if ext not in TEXT_EXTENSIONS and not name.startswith(".env"):
+                continue
+            try:
+                if os.path.getsize(full) > MAX_SCAN_BYTES:
+                    continue
+            except OSError:
                 continue
             text = self.read_text(full)
             if not text:
