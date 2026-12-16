@@ -36,7 +36,7 @@ python3 muse_doctor.py examples/demo-workspace
 
 ```text
 $ python3 muse_doctor.py examples/demo-workspace
-muse-doctor v0.1.0
+muse-doctor v0.2.0
 Grade: F  Total: 50.8/100
 Scores: security 0/100  structure 75/100  context 80/100  links 80/100
 Findings: 10 errors, 5 warnings
